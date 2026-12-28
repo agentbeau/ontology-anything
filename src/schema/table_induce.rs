@@ -44,7 +44,7 @@ pub const MAX_ENTITY_TYPES: usize = 32;
 pub const MAX_DIMENSIONS_PER_TABLE: usize = 8;
 /// Rows profiled per table for types, keys and joins.
 const PROFILE_ROWS: usize = 10_000;
-/// Maximum number of single-column distinct sets checked in one streaming pass.
+/// Maximum number of single columns checked in one streaming pass.
 const KEY_SCAN_COLUMNS: usize = 8;
 /// A repeated-value column with more distinct values than this is not a dimension.
 const MAX_DIMENSION_VALUES: usize = 1_000;
@@ -1099,6 +1099,46 @@ fn observe_unique<T: Eq + std::hash::Hash>(
     }
 }
 
+#[derive(Default)]
+enum PropertyKeys {
+    #[default]
+    Shared,
+    Separate(HashSet<Box<str>>),
+    Invalid,
+}
+
+#[derive(Default)]
+struct ColumnKeys {
+    source: HashSet<Box<str>>,
+    property: PropertyKeys,
+}
+
+impl ColumnKeys {
+    /// Keep one set until an emitted key actually differs from its source comparison key.
+    fn insert(&mut self, source: String, property: impl FnOnce() -> Option<String>) -> bool {
+        if self.source.contains(source.as_str()) {
+            return false;
+        }
+        if !matches!(self.property, PropertyKeys::Invalid) {
+            let unique = match (&mut self.property, property()) {
+                (PropertyKeys::Shared, Some(key)) if key == source => true,
+                (state @ PropertyKeys::Shared, Some(key)) => {
+                    let mut values = self.source.clone();
+                    let unique = values.insert(key.into_boxed_str());
+                    *state = PropertyKeys::Separate(values);
+                    unique
+                }
+                (PropertyKeys::Separate(values), Some(key)) => values.insert(key.into_boxed_str()),
+                _ => false,
+            };
+            if !unique {
+                self.property = PropertyKeys::Invalid;
+            }
+        }
+        self.source.insert(source.into_boxed_str())
+    }
+}
+
 /// Validate sampled unique columns and the selected composite, if any. Join comparisons
 /// use source text. A schema key must also survive property conversion (such as 01 and
 /// 1 becoming the same integer) and the normalization used for entity identity.
@@ -1133,7 +1173,7 @@ fn validate_keys(
         let end = (start + KEY_SCAN_COLUMNS).min(candidates.len());
         let mut columns: Vec<_> = candidates[start..end]
             .iter()
-            .map(|&i| (i, Some(HashSet::new()), Some(HashSet::new())))
+            .map(|&i| (i, ColumnKeys::default()))
             .collect();
         let check_tuple = batch == 0 && composite;
         if columns.is_empty() && !check_tuple {
@@ -1151,21 +1191,20 @@ fn validate_keys(
             let property_key = |i: usize| {
                 let datatype = prof.columns[i].datatype;
                 let text = profile::key_text(value(i)?, datatype)?;
-                let value =
-                    emitted_property(text, output_datatype(datatype, past_json[i]), nums[i]).0?;
-                Some(match value {
+                let datatype = output_datatype(datatype, past_json[i]);
+                if matches!(
+                    datatype,
+                    Datatype::String | Datatype::Date | Datatype::DateTime
+                ) {
+                    return Some(crate::ir::identity::normalize(text));
+                }
+                Some(match emitted_property(text, datatype, nums[i]).0? {
                     Value::String(s) => crate::ir::identity::normalize(&s),
                     other => other.to_string(),
                 })
             };
-            columns.retain_mut(|(i, join_values, property_values)| {
-                observe_unique(join_values, || source_key(*i));
-                if join_values.is_some() {
-                    observe_unique(property_values, || property_key(*i));
-                    true
-                } else {
-                    false
-                }
+            columns.retain_mut(|(i, keys)| {
+                source_key(*i).is_some_and(|key| keys.insert(key, || property_key(*i)))
             });
             if check_tuple {
                 observe_unique(&mut tuples, || {
@@ -1181,9 +1220,9 @@ fn validate_keys(
             }
             !columns.is_empty() || (check_tuple && tuples.is_some() && property_tuples.is_some())
         });
-        for (i, join_values, property_values) in columns {
-            prof.columns[i].unique = join_values.is_some_and(|values| !values.is_empty());
-            valid[i] = property_values.is_some_and(|values| !values.is_empty());
+        for (i, keys) in columns {
+            prof.columns[i].unique = !keys.source.is_empty();
+            valid[i] = prof.columns[i].unique && !matches!(keys.property, PropertyKeys::Invalid);
         }
     }
     let primary_valid = match prof.primary_key[..] {
