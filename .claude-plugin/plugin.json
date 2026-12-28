@@ -1,7 +1,7 @@
 {
   "name": "ontology-anything",
   "description": "Turn any file into a verified ontology: entities and relations with provenance for every fact.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": {
     "name": "Minhyeong Yu"
   },

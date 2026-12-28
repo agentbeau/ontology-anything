@@ -1,6 +1,6 @@
 [package]
 name = "ontology-anything"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Turn any data (text, documents, images, audio, video) into a verified ontology"
 license = "Apache-2.0"
@@ -47,13 +47,13 @@ blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
 encoding_rs = "0.8"
 # The one text-encoding detector every reader uses (BOM, declared charset, scoring).
-oa-charset = { path = "crates/oa-charset", version = "0.1" }
+oa-charset = { path = "crates/oa-charset", version = "0.2" }
 # Table, column and foreign-key naming rules, shared with oa-convert and built without it.
-oa-names = { path = "crates/oa-names", version = "0.1" }
+oa-names = { path = "crates/oa-names", version = "0.2" }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
-oa-convert = { path = "crates/oa-convert", version = "0.1", optional = true }
+oa-convert = { path = "crates/oa-convert", version = "0.2", optional = true }
 libc = "0.2"
 # `--schema ohi:<namespace>/<name>`: the ohi.dev catalog client (Apache-2.0). Its own HTTP
 # clients are off; `src/ohi.rs` sends its requests with the reqwest above.

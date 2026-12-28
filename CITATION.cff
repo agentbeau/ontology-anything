@@ -8,8 +8,8 @@ abstract: "Turn any data (text, documents, images, audio, video) into a verified
 authors:
   - family-names: Yu
     given-names: Minhyeong
-version: 0.1.0
-date-released: 2026-12-13
+version: 0.2.0
+date-released: 2026-12-28
 license: Apache-2.0
 url: "https://github.com/gogoymh/ontology-anything"
 repository-code: "https://github.com/gogoymh/ontology-anything"

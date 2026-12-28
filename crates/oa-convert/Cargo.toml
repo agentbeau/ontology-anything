@@ -1,6 +1,6 @@
 [package]
 name = "oa-convert"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Convert PDF, DOCX, PPTX, XLSX, DOC, PPT, XLS, MSG, HWP, HWPX, EPUB, EML, ODT, ODS, ODP and RTF into located segments, and read SQLite, SQL, archives, source code, chat exports, mailboxes, feeds, BibTeX, calendars, contacts, GeoJSON, GPX and KML into located facts"
 license = "Apache-2.0"
@@ -23,8 +23,8 @@ base64 = "0.22"
 # Pure Rust bzip2 (libbz2-rs-sys backend, MIT OR Apache-2.0 / bzip2-1.0.6 BSD-style).
 bzip2 = "0.6"
 encoding_rs = "0.8"
-oa-charset = { path = "../oa-charset", version = "0.1" }
-oa-names = { path = "../oa-names", version = "0.1" }
+oa-charset = { path = "../oa-charset", version = "0.2" }
+oa-names = { path = "../oa-names", version = "0.2" }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # Pure Rust xz decoder (MIT).
 lzma-rs = "0.3"

@@ -1,6 +1,6 @@
 //! The README's Citation BibTeX, `CITATION.cff` (GitHub's "Cite this repository") and
 //! `Cargo.toml` name the same work: author, title, year, version, URL and license.
-//! `scripts/release.sh` moves the version and year in both citation files.
+//! `scripts/release.sh` moves the version and release date in both citation files.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -91,6 +91,7 @@ fn readme_bibtex_matches_citation_cff_and_cargo_toml() {
 
     // Year: the release date's year, also the end of the key.
     let released = cff_str("date-released");
+    assert_eq!(bib["date"], released);
     assert_eq!(bib["year"], released[..4]);
 
     // Key: the project name without separators, then the year (metaontologylean2026,
