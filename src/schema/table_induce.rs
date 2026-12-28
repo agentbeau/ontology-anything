@@ -12,9 +12,8 @@
 //! object inside a row, a root object, XML elements inside elements) go to
 //! [`super::tree_induce`] instead, which reads them whole.
 //!
-//! Rows are streamed twice (a bounded profile sample, then emission), so no copy of the
-//! whole table is kept besides the facts themselves. Output order and ids depend on the
-//! input only, so the same input gives byte-identical results.
+//! Rows are streamed for a bounded profile sample, full-table key validation, and
+//! emission. Validation keeps only candidate keys, and drops them before emitting facts.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,6 +44,8 @@ pub const MAX_ENTITY_TYPES: usize = 32;
 pub const MAX_DIMENSIONS_PER_TABLE: usize = 8;
 /// Rows profiled per table for types, keys and joins.
 const PROFILE_ROWS: usize = 10_000;
+/// Maximum number of single-column distinct sets checked in one streaming pass.
+const KEY_SCAN_COLUMNS: usize = 8;
 /// A repeated-value column with more distinct values than this is not a dimension.
 const MAX_DIMENSION_VALUES: usize = 1_000;
 /// Longest value, in characters and words, of a dimension column (longer is free text).
@@ -751,7 +752,7 @@ impl Source<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NameCol {
-    /// The cell names the row; rows with the same name are one entity.
+    /// A verified unique cell names the row.
     Value(usize),
     /// A key column: the row is named `<Type> <key>`.
     Keyed(usize),
@@ -780,6 +781,7 @@ struct Plan {
     fks: Vec<(usize, usize, usize, String, &'static str)>,
     /// Columns other tables point at.
     targeted: Vec<usize>,
+    join_types: Vec<Datatype>,
     keys: Vec<String>,
     rows_sampled: usize,
 }
@@ -879,7 +881,11 @@ fn self_reference(raw: &RawTable, prof: &TableProfile, ci: usize, pk: usize) -> 
     let mut seen: HashSet<String> = HashSet::new();
     let mut hit = 0usize;
     for (v, own) in raw.values[ci].iter().zip(&raw.values[pk]) {
-        let Some(v) = v.as_deref().map(profile::norm_key) else {
+        let Some(v) = v
+            .as_deref()
+            .and_then(|v| profile::key_text(v, c.datatype))
+            .map(profile::norm_key)
+        else {
             continue;
         };
         if own.as_deref().map(profile::norm_key).as_ref() == Some(&v) {
@@ -1037,17 +1043,13 @@ fn pick_name(
     raw: &RawTable,
     prof: &TableProfile,
     wide: &[(usize, usize)],
-    plain: &dyn Fn(usize) -> bool,
+    usable: impl Fn(usize) -> bool,
 ) -> NameCol {
-    let rows = prof.rows;
     let col = |i: usize| &prof.columns[i];
     let unique_text = |i: usize| {
         let c = col(i);
-        !plain(i)
+        usable(i)
             && c.datatype == Datatype::String
-            && c.non_null > 0
-            && c.distinct == c.non_null
-            && c.non_null * 10 >= rows * 9
             && wide[i].0 <= MAX_NAME_CHARS
             && !table_rows::quantities(raw.values[i].iter().flatten().map(String::as_str))
     };
@@ -1070,18 +1072,140 @@ fn pick_name(
     if let [pk] = prof.primary_key[..] {
         return NameCol::Keyed(pk);
     }
-    if let Some(i) = (0..raw.columns.len()).find(|&i| {
-        let c = col(i);
-        !plain(i)
-            && c.datatype == Datatype::String
-            && !is_key_like(&raw.columns[i])
-            && c.non_null * 2 >= rows
-            && c.non_null > 0
-            && wide[i].0 <= MAX_NAME_CHARS
-    }) {
-        return NameCol::Value(i);
-    }
     NameCol::Row
+}
+
+/// The row's own first cell: a copied cell stands where its value is written.
+fn first_own_cell<'a>(row: &'a [Option<Cell>], copied: &[bool]) -> Option<(usize, &'a Cell)> {
+    row.iter()
+        .enumerate()
+        .filter(|(i, _)| !copied.get(*i).copied().unwrap_or(false))
+        .filter_map(|(i, c)| c.as_ref().map(|c| (i, c)))
+        .min_by_key(|(_, c)| c.char_start)
+}
+
+fn join_key(value: &str, datatype: Datatype) -> Option<String> {
+    profile::key_text(value, datatype).map(profile::norm_key)
+}
+
+fn observe_unique<T: Eq + std::hash::Hash>(
+    seen: &mut Option<HashSet<T>>,
+    read: impl FnOnce() -> Option<T>,
+) {
+    if let Some(values) = seen {
+        if !read().is_some_and(|key| values.insert(key)) {
+            *seen = None;
+        }
+    }
+}
+
+/// Validate sampled unique columns and the selected composite, if any. Join comparisons
+/// use source text. A schema key must also survive property conversion (such as 01 and
+/// 1 becoming the same integer) and the normalization used for entity identity.
+fn validate_keys(
+    src: &Source<'_>,
+    raw: &RawTable,
+    prof: &mut TableProfile,
+    left_out: &BTreeMap<usize, LeftOut>,
+    nums: &[Option<NumberFormat>],
+    past_json: &[bool],
+) -> Vec<bool> {
+    let candidates: Vec<_> = prof
+        .columns
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let candidate = c.unique && !src.plain(i);
+            c.unique = false;
+            candidate.then_some(i)
+        })
+        .collect();
+    let pk = &prof.primary_key;
+    let composite = pk.len() > 1 && pk.iter().all(|&i| !src.plain(i));
+    let mut tuples = composite.then(HashSet::new);
+    let mut property_tuples = composite.then(HashSet::new);
+    let mut valid = vec![false; prof.columns.len()];
+    // Wide tables keep a fixed number of sets in memory. An empty first batch lets a
+    // composite be validated even when neither of its columns was unique on its own.
+    let batches = candidates.len().div_ceil(KEY_SCAN_COLUMNS).max(1);
+    for batch in 0..batches {
+        let start = batch * KEY_SCAN_COLUMNS;
+        let end = (start + KEY_SCAN_COLUMNS).min(candidates.len());
+        let mut columns: Vec<_> = candidates[start..end]
+            .iter()
+            .map(|&i| (i, Some(HashSet::new()), Some(HashSet::new())))
+            .collect();
+        let check_tuple = batch == 0 && composite;
+        if columns.is_empty() && !check_tuple {
+            break;
+        }
+        let mut rows = 0;
+        src.each_row(|row, copied| {
+            let index = rows;
+            rows += 1;
+            if left_out.contains_key(&index) || first_own_cell(row, copied).is_none() {
+                return true;
+            }
+            let value = |i: usize| row.get(i)?.as_ref().map(|c| src.read(i, &c.value));
+            let source_key = |i: usize| join_key(value(i)?, prof.columns[i].datatype);
+            let property_key = |i: usize| {
+                let datatype = prof.columns[i].datatype;
+                let text = profile::key_text(value(i)?, datatype)?;
+                let value =
+                    emitted_property(text, output_datatype(datatype, past_json[i]), nums[i]).0?;
+                Some(match value {
+                    Value::String(s) => crate::ir::identity::normalize(&s),
+                    other => other.to_string(),
+                })
+            };
+            columns.retain_mut(|(i, join_values, property_values)| {
+                observe_unique(join_values, || source_key(*i));
+                if join_values.is_some() {
+                    observe_unique(property_values, || property_key(*i));
+                    true
+                } else {
+                    false
+                }
+            });
+            if check_tuple {
+                observe_unique(&mut tuples, || {
+                    pk.iter()
+                        .map(|&i| source_key(i))
+                        .collect::<Option<Vec<_>>>()
+                });
+                observe_unique(&mut property_tuples, || {
+                    pk.iter()
+                        .map(|&i| property_key(i))
+                        .collect::<Option<Vec<_>>>()
+                });
+            }
+            !columns.is_empty() || (check_tuple && tuples.is_some() && property_tuples.is_some())
+        });
+        for (i, join_values, property_values) in columns {
+            prof.columns[i].unique = join_values.is_some_and(|values| !values.is_empty());
+            valid[i] = property_values.is_some_and(|values| !values.is_empty());
+        }
+    }
+    let primary_valid = match prof.primary_key[..] {
+        [i] => valid[i],
+        _ => {
+            tuples.is_some_and(|values| !values.is_empty())
+                && property_tuples.is_some_and(|values| !values.is_empty())
+        }
+    };
+    if !primary_valid {
+        prof.primary_key = profile::single_key(raw, &prof.columns, |i| valid[i])
+            .into_iter()
+            .collect();
+    }
+    valid
+}
+
+fn output_datatype(datatype: Datatype, past_json: bool) -> Datatype {
+    match datatype {
+        Datatype::Integer | Datatype::Decimal if past_json => Datatype::String,
+        _ => datatype,
+    }
 }
 
 fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
@@ -1101,20 +1225,20 @@ fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
         .zip(&left_outs)
         .map(|(((src, raw), prof), left)| number_columns(src, raw, prof, left))
         .collect();
-    // A key the reader computed (a shape's bbox) names no row.
-    for (t, prof) in profiles.iter_mut().enumerate() {
-        if prof.primary_key.iter().any(|&i| sources[t].plain(i)) {
-            prof.primary_key.clear();
-        }
-    }
     let mut plans: Vec<Plan> = Vec::with_capacity(sources.len());
     let mut types: Vec<String> = Vec::new();
-    for (t, (raw, prof)) in raws.iter().zip(&profiles).enumerate() {
+    for (t, (raw, prof)) in raws.iter().zip(&mut profiles).enumerate() {
+        let valid = validate_keys(
+            &sources[t],
+            raw,
+            prof,
+            &left_outs[t],
+            &numbers[t].0,
+            &past_json[t],
+        );
         let wide = widths(raw);
-        // A computed column or a coded one (`sex`) never names a row.
-        let name_col = pick_name(raw, prof, &wide, &|i| {
-            sources[t].plain(i) || sources[t].labelled(i)
-        });
+        // Only a verified unique column can supply a name. Coded columns stay properties.
+        let name_col = pick_name(raw, prof, &wide, |i| valid[i] && !sources[t].labelled(i));
         let table_type = oa_names::table_entity_type(&sources[t].name);
         let row_type = match name_col {
             NameCol::Value(i) if !is_generic(&raw.columns[i]) => {
@@ -1146,13 +1270,11 @@ fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
                     n += 1;
                 }
                 // Planned as the number it is (a key, never a name), written as text.
-                let dt = match prof.columns[i].datatype {
-                    Datatype::Integer | Datatype::Decimal if past_json[t][i] => {
-                        info!(table = %sources[t].name, column = %h, "column holds a number past every JSON number; kept as text");
-                        Datatype::String
-                    }
-                    dt => dt,
-                };
+                let datatype = prof.columns[i].datatype;
+                let dt = output_datatype(datatype, past_json[t][i]);
+                if dt != datatype {
+                    info!(table = %sources[t].name, column = %h, "column holds a number past every JSON number; kept as text");
+                }
                 Some((key, dt))
             })
             .collect();
@@ -1190,6 +1312,7 @@ fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
             dims: Vec::new(),
             fks: Vec::new(),
             targeted: Vec::new(),
+            join_types: prof.columns.iter().map(|c| c.datatype).collect(),
             keys,
             rows_sampled: prof.rows,
         });
@@ -1359,6 +1482,23 @@ pub(crate) fn typed(v: &str, dt: Datatype) -> Option<Value> {
             Some(Value::String(crate::ir::nfc(v).into_owned()))
         }
     }
+}
+
+fn emitted_property(
+    value: &str,
+    datatype: Datatype,
+    format: Option<NumberFormat>,
+) -> (Option<Value>, bool) {
+    if let Some(f) = format.filter(|_| datatype != Datatype::String) {
+        return f
+            .value(value)
+            .map_or((None, false), |(v, near)| (Some(v), near));
+    }
+    let numeric = matches!(datatype, Datatype::Integer | Datatype::Decimal);
+    // A number the sampled type cannot hold is kept, not dropped.
+    let v =
+        typed(value, datatype).or_else(|| numeric.then(|| number::value_or_text(value)).flatten());
+    (v, numeric && number::is_rounded(value))
 }
 
 /// The facts read so far. Ids are found by a hash of the id pointing at the fact, not by
@@ -1678,14 +1818,7 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 return true;
             }
             let is_copy = |i: usize| copied.get(i).copied().unwrap_or(false);
-            // The row's own first cell: a copied cell stands where its value is written.
-            let Some((first_col, first)) = row
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !is_copy(*i))
-                .filter_map(|(i, c)| c.as_ref().map(|c| (i, c)))
-                .min_by_key(|(_, c)| c.char_start)
-            else {
+            let Some((first_col, first)) = first_own_cell(row, copied) else {
                 return true;
             };
             row_no += 1;
@@ -1732,19 +1865,8 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 // A coded cell is its label; its evidence keeps the code as written.
                 let value = src.read(i, &c.value);
                 let value = value.trim();
-                let v = match &plan.nums[i] {
-                    Some(f) if *dt != Datatype::String => f.value(value).map(|(v, near)| {
-                        rounded[i] += usize::from(near);
-                        v
-                    }),
-                    _ => {
-                        let numeric = matches!(dt, Datatype::Integer | Datatype::Decimal);
-                        rounded[i] += usize::from(numeric && number::is_rounded(value));
-                        // A number the sampled type cannot hold is kept, not dropped.
-                        typed(value, *dt)
-                            .or_else(|| numeric.then(|| number::value_or_text(value)).flatten())
-                    }
-                };
+                let (v, near) = emitted_property(value, *dt, plan.nums[i]);
+                rounded[i] += usize::from(near);
                 if let Some(v) = v {
                     properties.insert(key.clone(), v);
                 }
@@ -1787,9 +1909,11 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 confidence: Some(1.0),
             });
             for &k in &plan.targeted {
-                if let Some(c) = cell(k) {
+                if let Some(key) =
+                    cell(k).and_then(|c| join_key(src.read(k, &c.value), plan.join_types[k]))
+                {
                     key_maps[t]
-                        .entry((k, profile::norm_key(src.read(k, &c.value))))
+                        .entry((k, key))
                         .or_insert_with(|| row_id.clone());
                 }
             }
@@ -1830,11 +1954,14 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
             }
             for (n, (i, to, k, rel, _)) in plan.fks.iter().enumerate() {
                 let Some(c) = cell(*i) else { continue };
+                let Some(key) = join_key(src.read(*i, &c.value), plan.join_types[*i]) else {
+                    continue;
+                };
                 refs += 1;
                 // A table read before this one has all its keys: the link is made now,
                 // not held with its provenance until every table is read.
                 if *to < t {
-                    let key = (*k, profile::norm_key(src.read(*i, &c.value)));
+                    let key = (*k, key);
                     match key_maps[*to].get(&key) {
                         Some(target) => {
                             let prov =
@@ -1854,7 +1981,7 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                     at: (c.char_start, c.char_end),
                     table: *to,
                     col: *k,
-                    key: profile::norm_key(src.read(*i, &c.value)),
+                    key,
                     fk: n,
                     prov: link_provenance(src, &idx, name_cell, c, line, *i, is_copy(*i)),
                 });
