@@ -752,7 +752,7 @@ impl Source<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NameCol {
-    /// A verified unique cell names the row.
+    /// A unique cell names the row when it has a value.
     Value(usize),
     /// A key column: the row is named `<Type> <key>`.
     Keyed(usize),
@@ -1049,6 +1049,7 @@ fn pick_name(
     let unique_text = |i: usize| {
         let c = col(i);
         usable(i)
+            && c.unique
             && c.datatype == Datatype::String
             && wide[i].0 <= MAX_NAME_CHARS
             && !table_rows::quantities(raw.values[i].iter().flatten().map(String::as_str))
@@ -1072,7 +1073,23 @@ fn pick_name(
     if let [pk] = prof.primary_key[..] {
         return NameCol::Keyed(pk);
     }
+    if let Some(i) = (0..raw.columns.len()).find(|&i| {
+        usable(i)
+            && col(i).datatype == Datatype::String
+            && !is_key_like(&raw.columns[i])
+            && wide[i].0 <= MAX_NAME_CHARS
+    }) {
+        return NameCol::Value(i);
+    }
     NameCol::Row
+}
+
+fn value_row_type(src: &Source<'_>, header: &str) -> String {
+    oa_names::table_entity_type(if is_generic(header) {
+        &src.name
+    } else {
+        header
+    })
 }
 
 /// The row's own first cell: a copied cell stands where its value is written.
@@ -1111,6 +1128,7 @@ enum PropertyKeys {
 struct ColumnKeys {
     source: HashSet<Box<str>>,
     property: PropertyKeys,
+    missing: bool,
 }
 
 impl ColumnKeys {
@@ -1137,11 +1155,29 @@ impl ColumnKeys {
         }
         self.source.insert(source.into_boxed_str())
     }
+
+    fn has_usable_values(&self, src: &Source<'_>, header: &str) -> bool {
+        let values = match &self.property {
+            PropertyKeys::Shared => &self.source,
+            PropertyKeys::Separate(values) => values,
+            PropertyKeys::Invalid => return false,
+        };
+        if self.missing {
+            // Keep numbered fallback names distinct from every populated display name.
+            let row_type = value_row_type(src, header);
+            let prefix = format!("{} ", crate::ir::identity::normalize(&row_type));
+            if values.iter().any(|value| value.starts_with(&prefix)) {
+                return false;
+            }
+        }
+        !values.is_empty()
+    }
 }
 
 /// Validate sampled unique columns and the selected composite, if any. Join comparisons
 /// use source text. A schema key must also survive property conversion (such as 01 and
-/// 1 becoming the same integer) and the normalization used for entity identity.
+/// 1 becoming the same integer) and the normalization used for entity identity. A
+/// nullable label can supply display names when all its populated values are distinct.
 fn validate_keys(
     src: &Source<'_>,
     raw: &RawTable,
@@ -1155,9 +1191,15 @@ fn validate_keys(
         .iter_mut()
         .enumerate()
         .filter_map(|(i, c)| {
-            let candidate = c.unique && !src.plain(i);
+            let partial_name = c.datatype == Datatype::String
+                && c.distinct == c.non_null
+                && c.non_null > 0
+                && c.non_null * 2 >= raw.rows
+                && !src.labelled(i)
+                && !is_key_like(&raw.columns[i]);
+            let candidate = (c.unique || partial_name) && !src.plain(i);
             c.unique = false;
-            candidate.then_some(i)
+            candidate.then_some((i, partial_name))
         })
         .collect();
     let pk = &prof.primary_key;
@@ -1173,7 +1215,7 @@ fn validate_keys(
         let end = (start + KEY_SCAN_COLUMNS).min(candidates.len());
         let mut columns: Vec<_> = candidates[start..end]
             .iter()
-            .map(|&i| (i, ColumnKeys::default()))
+            .map(|&(i, partial_name)| (i, partial_name, ColumnKeys::default()))
             .collect();
         let check_tuple = batch == 0 && composite;
         if columns.is_empty() && !check_tuple {
@@ -1203,8 +1245,13 @@ fn validate_keys(
                     other => other.to_string(),
                 })
             };
-            columns.retain_mut(|(i, keys)| {
-                source_key(*i).is_some_and(|key| keys.insert(key, || property_key(*i)))
+            columns.retain_mut(|(i, partial_name, keys)| {
+                if let Some(key) = source_key(*i) {
+                    keys.insert(key, || property_key(*i))
+                } else {
+                    keys.missing = true;
+                    *partial_name
+                }
             });
             if check_tuple {
                 observe_unique(&mut tuples, || {
@@ -1220,13 +1267,13 @@ fn validate_keys(
             }
             !columns.is_empty() || (check_tuple && tuples.is_some() && property_tuples.is_some())
         });
-        for (i, keys) in columns {
-            prof.columns[i].unique = !keys.source.is_empty();
-            valid[i] = prof.columns[i].unique && !matches!(keys.property, PropertyKeys::Invalid);
+        for (i, _, keys) in columns {
+            prof.columns[i].unique = !keys.missing && !keys.source.is_empty();
+            valid[i] = keys.has_usable_values(src, &raw.columns[i]);
         }
     }
     let primary_valid = match prof.primary_key[..] {
-        [i] => valid[i],
+        [i] => prof.columns[i].unique && valid[i],
         _ => {
             tuples.is_some_and(|values| !values.is_empty())
                 && property_tuples.is_some_and(|values| !values.is_empty())
@@ -1278,12 +1325,9 @@ fn plan_tables(sources: &[Source<'_>]) -> Vec<Plan> {
         let wide = widths(raw);
         // Only a verified unique column can supply a name. Coded columns stay properties.
         let name_col = pick_name(raw, prof, &wide, |i| valid[i] && !sources[t].labelled(i));
-        let table_type = oa_names::table_entity_type(&sources[t].name);
         let row_type = match name_col {
-            NameCol::Value(i) if !is_generic(&raw.columns[i]) => {
-                oa_names::table_entity_type(&raw.columns[i])
-            }
-            _ => table_type,
+            NameCol::Value(i) => value_row_type(&sources[t], &raw.columns[i]),
+            _ => oa_names::table_entity_type(&sources[t].name),
         };
         if !types.contains(&row_type) {
             types.push(row_type.clone());
@@ -1870,31 +1914,23 @@ fn induce(sources: &[Source<'_>]) -> Prebuilt {
                 }
             };
             let cell = |i: usize| row.get(i).and_then(Option::as_ref);
+            let name_value = |i: usize| {
+                let c = cell(i)?;
+                let value = profile::key_text(src.read(i, &c.value), plan.join_types[i])?;
+                Some((c, value))
+            };
             let (name, name_cell, name_col) = match plan.name_col {
                 // Names in NFC: one written on macOS (decomposed Hangul) is the same row
                 // entity as one written elsewhere; evidence keeps the source's spelling.
-                NameCol::Value(i) if cell(i).is_some() => {
-                    let c = cell(i).unwrap();
-                    (
-                        crate::ir::nfc(src.read(i, &c.value).trim()).into_owned(),
-                        c,
-                        i,
-                    )
+                NameCol::Value(i) => {
+                    name_value(i).map(|(c, value)| (crate::ir::nfc(value).into_owned(), c, i))
                 }
-                NameCol::Keyed(i) if cell(i).is_some() => {
-                    let c = cell(i).unwrap();
-                    (
-                        format!(
-                            "{} {}",
-                            plan.row_type,
-                            crate::ir::nfc(src.read(i, &c.value).trim())
-                        ),
-                        c,
-                        i,
-                    )
-                }
-                _ => (format!("{} {row_no}", plan.row_type), first, first_col),
-            };
+                NameCol::Keyed(i) => name_value(i).map(|(c, value)| {
+                    (format!("{} {}", plan.row_type, crate::ir::nfc(value)), c, i)
+                }),
+                _ => None,
+            }
+            .unwrap_or_else(|| (format!("{} {row_no}", plan.row_type), first, first_col));
             let mut properties = BTreeMap::new();
             properties.insert("name".to_string(), Value::String(name.clone()));
             for (i, p) in plan.props.iter().enumerate() {
