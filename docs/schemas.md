@@ -109,3 +109,46 @@ ontology-anything extract orders.csv --schema shop.txt --offline
 ```
 
 Calls go to the model you ask for (`--model`, or `"provider": {"model": ...}` in HTTP and gRPC options), else to `text_model` / `vision_model` / `audio_model` from your config. The Decisions API is optional: set `decision_model` (default `typesafe/jev-1.14`) to get a calibrated relation check, or `decisions_enabled = false` (env `OPENROUTER_DECISION_MODEL=off`). When the gateway has no Decisions API, the first 404 turns it off for the process and extraction continues LLM-only. Benchmark runs pass `pin_models` (`--pin-models` on the CLI, set by `ontology_bench`) to keep the fixed backbone that [How It Works](how-it-works.md) names.
+
+## Compare an ODCS contract with Unity Catalog
+
+Run these commands from the repository root. The sample snapshot and CSV describe the same staffing table.
+
+```bash
+ontology-anything schema examples/catalog/contract.yaml
+ontology-anything schema examples/catalog/tables.json
+ontology-anything schema examples/catalog/contract.yaml --compare-catalog examples/catalog/tables.json
+```
+
+The schema loader reads ODCS `apiVersion: v3.1.0` and `kind: DataContract` in YAML or JSON. Each `schema` entry becomes an entity type, and its `properties` become columns. Logical names identify the type and properties in the graph. Physical and business names are kept as aliases, and descriptions are carried over. Extraction uses these aliases to match CSV headers such as `Full Name`. Supported logical types are `string`, `integer`, `number`, `boolean`, `date` and `timestamp`. The conversion carries `required`, `unique` and explicit primary keys. Composite keys follow `primaryKeyPosition` from lowest to highest. Unpositioned key columns follow in declaration order with a warning.
+
+The Unity Catalog reader accepts a JSON `TableInfo` object or a `ListTables` response. Table identities use `full_name` or the three parts `catalog_name`, `schema_name` and `name`. Column names, scalar types, nullability and comments carry over. A primary key comes from `table_constraints[].primary_key_constraint.child_columns` in the order supplied. A list response may omit constraints. Unsupported column types are imported as strings, and missing nullability is imported as optional. Warnings identify omitted columns, pagination, unsupported rules and fallback conversions. `schema` prints them to stderr and extraction carries them in `meta.warnings`. Pagination tokens, storage locations and arbitrary catalog properties are discarded.
+
+The comparison uses `physicalName` when present and falls back to `name` for tables and columns. Matching is ASCII case-insensitive. A short table name must have exactly one match in the supplied snapshot. The report covers table presence, column presence, normalized scalar type and nullability for required columns. It includes the matched table and column scope. Extra columns are allowed. An integer column satisfies a contract's `number` type. The scope is the supplied metadata snapshot and its scalar type families. Quality rules, row validation, key checks, precision, length, integer width and timestamp zone semantics are outside that scope.
+
+Exit code `0` means all structural checks passed. Code `1` means at least one known violation. Code `2` means an indeterminate result or invalid input. Findings carry a status, a location, expected and observed values, and a reason code. For example, a nullable catalog column required by the contract yields this finding.
+
+```json
+{
+  "status": "violation",
+  "location": {"table": "main.staff.assignments", "column": "Is Active"},
+  "expected": false,
+  "observed": true,
+  "reason": "nullable_required_column"
+}
+```
+
+Findings marked `unknown` cover conditions such as ambiguous names, missing type or nullability evidence, omitted columns and a next-page token. A report can contain both violations and unknowns. When a response has another page, combine the pages into one local list before treating a missing table as a violation.
+
+Use the same contract to extract rows for the two Trilogy consumers.
+
+```bash
+ontology-anything extract examples/catalog/assignments.csv --schema examples/catalog/contract.yaml \
+  --offline --mode strict --format property_graph -o /tmp/assignments.graph.json
+ontology-anything extract examples/catalog/assignments.csv --schema examples/catalog/contract.yaml \
+  --offline --mode strict --format auto_ontology_mcp -o /tmp/assignments.bundle.json
+```
+
+Place the property graph at `$WORK/ontologies/assignments/property_graph.json` and run `meta-ontology check "$WORK"` with the workspace query spec for mapping review. Its schema carries the declared key order, and entity provenance points to CSV rows. Send the bundle to Auto Ontology MCP with `ingest_ontology_anything`. The bundle carries table definitions and keys, and each extracted row has `_locator` and `_evidence`. See [Trilogy integrations](integrations.md) for the tool arguments and CLI handoff.
+
+Format references include the [ODCS v3.1.0 schema](https://github.com/bitol-io/open-data-contract-standard/blob/v3.1.0/docs/schema.md), the [Unity Catalog OpenAPI specification](https://github.com/unitycatalog/unitycatalog/blob/main/api/all.yaml) and the [Databricks Tables API](https://docs.databricks.com/api/workspace/tables/list).

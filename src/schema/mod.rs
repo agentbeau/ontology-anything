@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::error::{EngineError, Result};
 
 pub mod aom;
+pub mod catalog;
 pub mod contradictions;
 pub mod doc_tables;
 pub mod graphql;
@@ -813,6 +814,12 @@ impl ExtractionOptions {
             match raw
                 .as_ref()
                 .and_then(|r| r.get("ontology_schema"))
+                .filter(|s| {
+                    !matches!(
+                        load::value_format(s, false),
+                        load::SchemaFormat::Odcs | load::SchemaFormat::UnityCatalog
+                    )
+                })
                 .map(|s| {
                     let mut s = s.clone();
                     desugar_inline_rules(&mut s, false)?;
@@ -2538,6 +2545,18 @@ impl ConstraintKind {
 impl SchemaConstraint {
     /// `Type.prop` -> (`Type`, Some(`prop`)); `Type` -> (`Type`, None).
     pub fn split_target(&self) -> (&str, Option<&str>) {
+        // An explicit property can disambiguate a qualified entity name.
+        if let Some(property) = self.params.get("property").and_then(Value::as_str) {
+            if let Some(ty) = self
+                .target
+                .strip_suffix(property)
+                .and_then(|s| s.strip_suffix('.'))
+            {
+                if !ty.is_empty() && !property.trim().is_empty() {
+                    return (ty.trim(), Some(property.trim()));
+                }
+            }
+        }
         match self.target.split_once('.') {
             Some((t, p)) if !p.trim().is_empty() => (t.trim(), Some(p.trim())),
             _ => (self.target.trim(), None),

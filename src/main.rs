@@ -61,7 +61,7 @@ enum Cmd {
     },
     /// Read a schema in any format (plain English sentences included), check it, and print it
     Schema {
-        /// Schema file: YAML, JSON, OWL, SQL DDL, GraphQL, LinkML, Neo4j OGS, ... or plain
+        /// Schema file: YAML, JSON, OWL, SQL DDL, GraphQL, LinkML, Neo4j OGS, ODCS, Unity Catalog, ... or plain
         /// English sentences, or an ontology from ohi.dev (`ohi:w3c/prov-o@2013`)
         file: PathBuf,
         /// Print YAML instead of JSON
@@ -76,6 +76,9 @@ enum Cmd {
         /// it under "Not imported", for `meta-ontology conversion --warnings`
         #[arg(long, value_name = "PATH", requires = "ogs")]
         warnings: Option<PathBuf>,
+        /// Compare an ODCS contract with a local Unity Catalog JSON snapshot
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["yaml", "ogs"])]
+        compare_catalog: Option<PathBuf>,
     },
     /// Install or print the agent skill (SKILL.md) for coding agents
     #[command(subcommand)]
@@ -176,7 +179,7 @@ struct ExtractArgs {
     format: Format,
     /// Ontology schema: this engine's JSON or YAML, an auto-ontology-mcp export, or an
     /// ontology in Turtle, N-Triples, RDF/XML (.owl/.rdf), JSON-LD, OWL/XML (.owx), OWL
-    /// Functional (.ofn), Manchester (.omn), SQL DDL (.sql), JSON Schema, LinkML or a Neo4j
+    /// Functional (.ofn), Manchester (.omn), SQL DDL (.sql), JSON Schema, LinkML, ODCS, Unity Catalog or a Neo4j
     /// OGS model, told apart by content. `ohi:<namespace>/<name>[@version][#format]` fetches
     /// an ontology from ohi.dev instead. Defaults the mode to `hybrid`
     #[arg(short, long)]
@@ -483,9 +486,14 @@ fn main() -> ExitCode {
             yaml,
             ogs,
             warnings,
+            compare_catalog,
         } => {
             init_logs("warn", false);
-            schema_cmd(&file, yaml, ogs, warnings.as_deref())
+            if let Some(catalog) = compare_catalog {
+                compare_catalog_cmd(&file, &catalog)
+            } else {
+                schema_cmd(&file, yaml, ogs, warnings.as_deref())
+            }
         }
         Cmd::Verifiers { json } => {
             init_logs("warn", false);
@@ -1025,6 +1033,21 @@ fn exit_for(results: &[Summary]) -> ExitCode {
 
 /// Reads `file` as `extract --schema` would, prints the schema it read (stdout) and its
 /// warnings (stderr), or every problem and status 1, so a schema is checked before a run.
+fn compare_catalog_cmd(contract: &Path, catalog: &Path) -> AnyResult<ExitCode> {
+    let contract = std::fs::read_to_string(contract)?;
+    let catalog = std::fs::read_to_string(catalog)?;
+    match ontology_engine::schema::catalog::compare(&contract, &catalog) {
+        Ok((report, code)) => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(ExitCode::from(code))
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
 fn schema_cmd(
     file: &Path,
     yaml: bool,

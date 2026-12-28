@@ -87,7 +87,7 @@ fn ident(name: &str, fallback: &str, max: usize) -> String {
 }
 
 /// Column name auto-ontology-mcp accepts: snake_case ASCII, never `id` or `_*`.
-fn column_name(prop: &str) -> String {
+pub(crate) fn column_name(prop: &str) -> String {
     match ident(prop, "col", 63).as_str() {
         "id" => "external_id".to_string(),
         other => other.to_string(),
@@ -247,7 +247,7 @@ fn to_display_name(snake: &str) -> String {
         .join(" ")
 }
 
-fn pluralize_table(name: &str) -> String {
+pub(crate) fn pluralize_table(name: &str) -> String {
     let base = ident(name, "entity", 60);
     if base.ends_with("ss") || base.ends_with('x') || base.ends_with("ch") || base.ends_with("sh") {
         format!("{base}es")
