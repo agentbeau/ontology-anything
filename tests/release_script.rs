@@ -69,11 +69,17 @@ fn prerelease_is_tagged_with_a_matching_dependency() {
         "release.sh 0.9.0-rc.1: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    ok(
-        &dir,
-        "git",
-        &["rev-parse", "-q", "--verify", "refs/tags/v0.9.0-rc.1"],
+    assert_eq!(
+        ok(&dir, "git", &["cat-file", "-t", "refs/tags/v0.9.0-rc.1"]).trim(),
+        "tag"
     );
+    let citation = ok(&dir, "git", &["show", "v0.9.0-rc.1:CITATION.cff"]);
+    let citation: serde_yaml::Value = serde_yaml::from_str(&citation).unwrap();
+    let date = citation["date-released"].as_str().unwrap();
+    let changelog = ok(&dir, "git", &["show", "v0.9.0-rc.1:CHANGELOG.md"]);
+    assert!(changelog.contains(&format!("## [0.9.0-rc.1] - {date}")));
+    let readme = ok(&dir, "git", &["show", "v0.9.0-rc.1:README.md"]);
+    assert!(readme.contains(&format!("  date    = {{{date}}},")));
     let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
     assert!(
         cargo.contains(r#"path = "crates/oa-convert", version = "0.9.0-rc.1""#),

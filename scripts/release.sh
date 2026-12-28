@@ -148,6 +148,7 @@ def replace_once(path: Path, pattern: str, value: str) -> None:
 replace_once(Path("CITATION.cff"), r"^(version:\s*)\S+", version)
 replace_once(Path("CITATION.cff"), r"^(date-released:\s*)\S+", today)
 replace_once(Path("README.md"), r"^(  version = \{)[^}]*", version)
+replace_once(Path("README.md"), r"^(  date    = \{)[^}]*", today)
 replace_once(Path("README.md"), r"^(  year    = \{)[^}]*", today[:4])
 replace_once(Path("README.md"), r"^(@software\{ontologyanything)\d{4}", today[:4])
 PY
