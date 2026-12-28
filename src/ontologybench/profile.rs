@@ -133,6 +133,20 @@ pub fn norm_key(v: &str) -> String {
     s.to_lowercase()
 }
 
+fn is_null_marker(v: &str, datatype: Datatype) -> bool {
+    if matches!(datatype, Datatype::String | Datatype::Boolean) {
+        NULL_MARKERS.contains(&v)
+    } else {
+        SENTINELS.contains(&v)
+    }
+}
+
+/// The text of a key cell, with the same missing-value markers as the profiler.
+pub(crate) fn key_text(v: &str, datatype: Datatype) -> Option<&str> {
+    let v = v.trim();
+    (!v.is_empty() && !is_null_marker(v, datatype)).then_some(v)
+}
+
 pub fn profile_column(
     name: &str,
     values: &[Option<String>],
@@ -160,15 +174,9 @@ pub fn profile_column(
         Some(h) => Datatype::from_hint(h),
         None => infer_type(&typed),
     };
-    let numeric_or_temporal = !matches!(datatype, Datatype::String | Datatype::Boolean);
     for v in &real {
         // In text columns only markers that can never be a real label count as missing.
-        let marker = if numeric_or_temporal {
-            SENTINELS.contains(v)
-        } else {
-            NULL_MARKERS.contains(v)
-        };
-        if marker {
+        if is_null_marker(v, datatype) {
             na_values.insert((*v).to_string());
         }
     }
@@ -368,25 +376,34 @@ fn keyable(c: &ColumnProfile) -> bool {
     !matches!(c.datatype, Datatype::Decimal | Datatype::Boolean)
 }
 
+pub(crate) fn single_key(
+    t: &RawTable,
+    cols: &[ColumnProfile],
+    valid: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if t.rows < 2 {
+        return None;
+    }
+    let table = table_stem(&t.rel_path);
+    let (i, c) = cols
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| c.unique && keyable(c) && valid(*i))
+        .max_by_key(|(i, c)| (key_name_score(&c.name, &table), -(*i as i64)))?;
+    // A unique free-text column in a tiny table is not much of a key.
+    (key_name_score(&c.name, &table) > 0 || t.rows >= 3).then_some(i)
+}
+
 /// The best minimal unique column set: one column if any is unique (preferring names that
 /// read like identifiers and early positions), else the best unique pair, then triple.
 fn infer_primary_key(t: &RawTable, cols: &[ColumnProfile]) -> Vec<usize> {
     if t.rows < 2 {
         return Vec::new();
     }
-    let table = table_stem(&t.rel_path);
-    let single = cols
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.unique && keyable(c))
-        .max_by_key(|(i, c)| (key_name_score(&c.name, &table), -(*i as i64)));
-    if let Some((i, c)) = single {
-        // A unique free-text column in a tiny table is not much of a key; still the best
-        // evidence there is, and grain scoring accepts any minimal unique key.
-        if key_name_score(&c.name, &table) > 0 || t.rows >= 3 {
-            return vec![i];
-        }
+    if let Some(i) = single_key(t, cols, |_| true) {
+        return vec![i];
     }
+    let table = table_stem(&t.rel_path);
     let cand: Vec<usize> = (0..cols.len())
         .filter(|i| keyable(&cols[*i]) && cols[*i].nulls == 0 && cols[*i].distinct > 1)
         .take(24)

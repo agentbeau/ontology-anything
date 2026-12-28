@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::Value;
+use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Instant;
 use tower::ServiceExt;
@@ -284,6 +285,125 @@ async fn folder_of_csv_files_links_by_foreign_key() {
         named(&doc, "Acme Corp")["provenance"][0]["file"],
         "shop/customers.csv"
     );
+}
+
+#[tokio::test]
+async fn inferred_keys_require_full_table_uniqueness() {
+    let mut csv = String::from("id,quantity\n");
+    for id in 1..=10_000 {
+        writeln!(csv, "{id},2").unwrap();
+    }
+    for (last, keys) in [
+        ("1", serde_json::json!([])),
+        ("00001", serde_json::json!([])),
+        ("", serde_json::json!([])),
+        ("NULL", serde_json::json!([])),
+        ("10001", serde_json::json!(["id"])),
+    ] {
+        let data = format!("{csv}{last},3\n");
+        let doc = offline(data.as_bytes(), "inventory.csv").await;
+        assert_eq!(
+            doc["schema"]["entity_types"][0]["keys"], keys,
+            "ID {last:?}"
+        );
+        assert_eq!(entities(&doc).len(), 10_001, "ID {last:?}");
+        assert!(entities(&doc)
+            .iter()
+            .any(|e| { e["properties"]["quantity"] == 3 && e["provenance"][0]["line"] == 10_002 }));
+    }
+
+    let mut csv = String::from("batch_id,slot_id\n");
+    for batch in 1..=100 {
+        for slot in 1..=100 {
+            writeln!(csv, "B{batch},S{slot}").unwrap();
+        }
+    }
+    for (last, keys) in [
+        ("b1,s1", serde_json::json!([])),
+        (",S1", serde_json::json!([])),
+        ("B101,S1", serde_json::json!(["batch_id", "slot_id"])),
+    ] {
+        let data = format!("{csv}{last}\n");
+        let doc = offline(data.as_bytes(), "inventory.csv").await;
+        assert_eq!(doc["schema"]["entity_types"][0]["keys"], keys, "{last}");
+        assert_eq!(entities(&doc).len(), 10_001, "{last}");
+    }
+
+    let mut csv = String::from("id,sku_id,quantity\n");
+    for id in 1..=10_000 {
+        writeln!(csv, "{id},SKU{id},2").unwrap();
+    }
+    csv.push_str("1,SKU10001,3\n");
+    let doc = offline(csv.as_bytes(), "inventory.csv").await;
+    assert_eq!(
+        doc["schema"]["entity_types"][0]["keys"],
+        serde_json::json!(["sku_id"])
+    );
+    assert_eq!(entities(&doc).len(), 10_001);
+
+    let mut csv = String::from("name,quantity\n");
+    for id in 1..=10_000 {
+        writeln!(csv, "Item {id},2").unwrap();
+    }
+    csv.push_str("Item   1,3\n");
+    let doc = offline(csv.as_bytes(), "inventory.csv").await;
+    assert_eq!(
+        doc["schema"]["entity_types"][0]["keys"],
+        serde_json::json!([])
+    );
+    assert_eq!(entities(&doc).len(), 10_001);
+}
+
+#[tokio::test]
+async fn inferred_joins_require_unique_full_table_targets() {
+    // The target's primary key is directory_id. The sampled join uses customer_id.
+    let mut directory = String::from("directory_id,customer_id\n");
+    for id in 1..=10_000 {
+        writeln!(directory, "D{id},C{id}").unwrap();
+    }
+    let orders = "order_id,customer_id\nO1,c1\nO2,C2\nO3,C1\nO4,NULL\n";
+    for (last, valid) in [("c1", false), ("", false), ("C10001", true)] {
+        let zip = fixtures::zip_of(&[
+            ("shop/directory.csv", format!("{directory}D10001,{last}\n")),
+            ("shop/orders.csv", orders.to_string()),
+        ]);
+        let doc = offline(&zip, "shop.zip").await;
+        assert_eq!(of_type(&doc, "Directory").len(), 10_001);
+        assert_eq!(
+            doc["schema"]["entity_types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|ty| ty["name"] == "Directory")
+                .unwrap()["keys"],
+            serde_json::json!(["directory_id"])
+        );
+        let joins: Vec<_> = relations(&doc)
+            .iter()
+            .filter(|r| r["type"] == "HAS_CUSTOMER")
+            .collect();
+        assert_eq!(joins.len(), if valid { 3 } else { 0 }, "{last:?}");
+        let declared = doc["schema"]["relation_types"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|r| r["name"] == "HAS_CUSTOMER"));
+        assert_eq!(declared, valid, "{last:?}");
+        if valid {
+            let order = named(&doc, "Order O1");
+            let target = named(&doc, "Directory D1");
+            let link = joins
+                .iter()
+                .find(|r| r["source_id"] == order["id"])
+                .unwrap();
+            assert_eq!(link["target_id"], target["id"]);
+            assert_eq!(link["provenance"][0]["file"], "shop/orders.csv");
+            assert_eq!(link["provenance"][0]["line"], 2);
+            assert!(link["provenance"][0]["evidence"]
+                .as_str()
+                .unwrap()
+                .contains("c1"));
+            assert_eq!(target["provenance"][0]["file"], "shop/directory.csv");
+        }
+    }
 }
 
 #[tokio::test]
