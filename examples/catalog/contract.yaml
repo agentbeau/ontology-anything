@@ -1,0 +1,34 @@
+apiVersion: v3.1.0
+kind: DataContract
+id: roster
+name: Roster
+version: '1.0.0'
+status: active
+schema:
+  - name: Assignment
+    physicalName: main.staff.assignments
+    businessName: Staff Assignment
+    description: A staffing assignment.
+    properties:
+      - name: person
+        physicalName: Full Name
+        businessName: Worker
+        description: Name on the roster.
+        logicalType: string
+        required: true
+        primaryKey: true
+        primaryKeyPosition: 2
+      - name: assignment_id
+        physicalName: Assignment ID
+        logicalType: integer
+        required: true
+        unique: true
+        primaryKey: true
+        primaryKeyPosition: 1
+      - name: active
+        physicalName: Is Active
+        logicalType: boolean
+        required: true
+        quality:
+          - type: text
+            description: Check active assignments every quarter.

@@ -1,0 +1,19 @@
+{
+  "tables": [
+    {
+      "catalog_name": "main",
+      "schema_name": "staff",
+      "name": "assignments",
+      "comment": "Published staffing assignments.",
+      "columns": [
+        {"name": "Full Name", "type_name": "STRING", "nullable": false, "comment": "Name on the roster."},
+        {"name": "Assignment ID", "type_name": "LONG", "nullable": false},
+        {"name": "Is Active", "type_name": "BOOLEAN", "nullable": false},
+        {"name": "Notes", "type_name": "STRING", "nullable": true}
+      ],
+      "table_constraints": [
+        {"primary_key_constraint": {"name": "assignments_pk", "child_columns": ["Assignment ID", "Full Name"]}}
+      ]
+    }
+  ]
+}

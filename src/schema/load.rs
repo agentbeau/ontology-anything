@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 use super::{
-    aom, graphql, jsonld, jsonschema, linkml, ogs, owl, prose, rdfxml, sql, turtle, xml,
+    aom, catalog, graphql, jsonld, jsonschema, linkml, ogs, owl, prose, rdfxml, sql, turtle, xml,
     EntityTypeDef, IriSource, OntologySchema, PropertyDef, RelationTypeDef, SchemaConstraint,
     SchemaLineage, SchemaOrigin,
 };
@@ -34,6 +34,8 @@ pub enum SchemaFormat {
     LinkMl,
     /// A Neo4j Ontology Graph Specification (OGS) model (YAML or JSON).
     Ogs,
+    Odcs,
+    UnityCatalog,
 }
 
 impl SchemaFormat {
@@ -55,6 +57,8 @@ impl SchemaFormat {
             Self::Prose => "plain english",
             Self::LinkMl => "linkml",
             Self::Ogs => "neo4j ogs",
+            Self::Odcs => "ODCS",
+            Self::UnityCatalog => "Unity Catalog",
         }
     }
 }
@@ -62,7 +66,7 @@ impl SchemaFormat {
 /// What a schema file can be, for error messages and `--help`.
 pub const FORMATS_HELP: &str = "this engine's schema (JSON or YAML), an auto-ontology-mcp export, \
 Turtle, N-Triples, RDF/XML, JSON-LD, OWL/XML, OWL Functional Syntax, Manchester OWL Syntax, \
-SQL DDL, JSON Schema, GraphQL SDL, LinkML, a Neo4j OGS model or plain English sentences (`A Customer has a name and an email (key).`)";
+SQL DDL, JSON Schema, GraphQL SDL, LinkML, a Neo4j OGS model, ODCS v3.1.0, Unity Catalog JSON or plain English sentences (`A Customer has a name and an email (key).`)";
 
 const MANCHESTER_FRAMES: &[&str] = &[
     "Prefix:",
@@ -109,7 +113,9 @@ fn looks_like_ntriples(line: &str) -> bool {
 /// The JSON-shaped formats, told apart by their keys.
 /// `yaml` names the format of this engine's own schema when no other shape matches.
 pub fn value_format(v: &Value, yaml: bool) -> SchemaFormat {
-    if jsonld::looks_like_jsonld(v) {
+    if catalog::looks_like_odcs(v) {
+        SchemaFormat::Odcs
+    } else if jsonld::looks_like_jsonld(v) {
         SchemaFormat::JsonLd
     } else if aom::looks_like_aom_schema(v) {
         SchemaFormat::AomExport
@@ -119,6 +125,8 @@ pub fn value_format(v: &Value, yaml: bool) -> SchemaFormat {
         SchemaFormat::LinkMl
     } else if ogs::looks_like_ogs(v) {
         SchemaFormat::Ogs
+    } else if !yaml && catalog::looks_like_unity(v) {
+        SchemaFormat::UnityCatalog
     } else if yaml {
         SchemaFormat::Yaml
     } else {
@@ -181,6 +189,12 @@ pub fn detect(raw: &str, ext: &str) -> SchemaFormat {
     if graphql::looks_like_graphql(t) {
         return SchemaFormat::GraphqlSdl;
     }
+    if t.contains("DataContract")
+        && t.contains("apiVersion")
+        && serde_yaml::from_str::<Value>(t).is_ok_and(|v| catalog::looks_like_odcs(&v))
+    {
+        return SchemaFormat::Odcs;
+    }
     match ext {
         "ttl" | "turtle" | "n3" | "owl" => SchemaFormat::Turtle,
         "nt" => SchemaFormat::NTriples,
@@ -218,6 +232,15 @@ pub fn schema_from_text_with_lineage(
     let format = detect(raw, ext);
     let raw = raw.trim_start_matches('\u{feff}');
     let (schema, warnings) = match format {
+        SchemaFormat::Odcs | SchemaFormat::UnityCatalog => {
+            let value = if format == SchemaFormat::Odcs {
+                catalog::odcs_document(raw)?
+            } else {
+                catalog::unity_document(raw)?
+            };
+            let (schema, warnings, _) = schema_from_value(&value, false)?;
+            return Ok((schema, warnings, format, schema_origin(&value)));
+        }
         SchemaFormat::Turtle | SchemaFormat::NTriples => {
             let triples = turtle::parse_terms(raw).map_err(|e| {
                 let name = if format == SchemaFormat::Turtle {
@@ -359,6 +382,9 @@ pub fn schema_lineage(v: &Value) -> Option<SchemaLineage> {
 
 /// [`schema_lineage`] and [`schema_not_exported`] of one schema document.
 pub fn schema_origin(v: &Value) -> SchemaOrigin {
+    if value_format(v, false) == SchemaFormat::UnityCatalog {
+        return SchemaOrigin::default();
+    }
     SchemaOrigin {
         derived_from: schema_lineage(v),
         not_exported: schema_not_exported(v),
@@ -908,6 +934,8 @@ pub fn schema_from_value(
     }
     let format = value_format(v, yaml);
     let (schema, warnings) = match format {
+        SchemaFormat::Odcs => catalog::odcs_schema(v)?,
+        SchemaFormat::UnityCatalog => catalog::unity_schema(v)?,
         SchemaFormat::JsonLd => {
             let triples = jsonld::parse_terms(v).map_err(|e| format!("JSON-LD: {e}"))?;
             let imports = imports_in(&triples, "JSON-LD");
